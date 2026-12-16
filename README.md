@@ -22,8 +22,8 @@ Small widget to see and control currently playing media on your computer without
 
 ### Download (Recommended)
 1. Go to the [Releases](../../releases) page and download the latest Windows `.zip` package:
-   * **`NowPlayingWidget-v1.0.0-win-x64-standalone.zip`** — Self-contained (bundles the .NET 8 runtime; easiest for most users).
-   * **`NowPlayingWidget-v1.0.0-win-x64-framework-dependent.zip`** — Smaller download, requires the **.NET 8 Desktop Runtime** already installed on Windows.
+   * **`NowPlayingWidget-vx.x.x-win-x64-standalone.zip`** — Self-contained (bundles the .NET 8 runtime; easiest for most users).
+   * **`NowPlayingWidget-vx.x.x-win-x64-framework-dependent.zip`** — Smaller download, requires the **.NET 8 Desktop Runtime** already installed on Windows.
 2. Extract all files into a folder of your choice (keep any accompanying `.dll` files in the same folder as `.exe` file if present).
 3. Run `NowPlayingWidget-vx.x.x-win-x64-xxx.exe`.
 
