@@ -51,10 +51,13 @@ namespace NowPlayingWidget
         private bool _allowClose;
 
         //File path to save settings of the widget
-        private static readonly string SettingsFilePath = Path.Combine(
+        private static readonly string SettingsDir = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "NowPlayingWidget",
-        "settings.json");
+        "NowPlayingWidget");
+
+        private static readonly string SettingsFilePath = Path.Combine(SettingsDir, "settings.json");
+        private static readonly string LegacyPositionFilePath = Path.Combine(SettingsDir, "position.json");
+
         private sealed class WidgetSettings
         {
             public double[]? Position { get; set; }
@@ -62,7 +65,7 @@ namespace NowPlayingWidget
         }
 
         private WidgetSettings _settings = new();
-           
+
         //To handle keeping the app out of alt-tab menu / task bar in both 32 & 64 bit
         [DllImport("user32.dll", EntryPoint = "GetWindowLongW", SetLastError = true)]
         private static extern int GetWindowLong32(IntPtr hWnd, int nIndex);
@@ -124,6 +127,7 @@ namespace NowPlayingWidget
             }
 
             _ = StartListeningToMusic();
+            _hideTimer.Start();
         }
 
         protected override void OnSourceInitialized(EventArgs e)
@@ -148,13 +152,28 @@ namespace NowPlayingWidget
 
                     if (json.StartsWith('['))
                     {
-                        // Backward compatibility with v1.0.0 position.json array format
                         var legacyPos = JsonSerializer.Deserialize<double[]>(json);
                         _settings = new WidgetSettings { Position = legacyPos };
                     }
                     else if (json.StartsWith('{'))
                     {
                         _settings = JsonSerializer.Deserialize<WidgetSettings>(json) ?? new WidgetSettings();
+                    }
+                }
+                else if (File.Exists(LegacyPositionFilePath))
+                {
+                    // Migrate v1.0.0 position.json -> settings.json
+                    string json = File.ReadAllText(LegacyPositionFilePath).Trim();
+                    if (json.StartsWith('['))
+                    {
+                        var legacyPos = JsonSerializer.Deserialize<double[]>(json);
+                        _settings = new WidgetSettings { Position = legacyPos };
+                    }
+
+                    SaveSettings();
+                    if (File.Exists(SettingsFilePath))
+                    {
+                        File.Delete(LegacyPositionFilePath);
                     }
                 }
             }
@@ -260,27 +279,54 @@ namespace NowPlayingWidget
             var menu = new Forms.ContextMenuStrip();
 
             int initialPercent = Math.Clamp((int)Math.Round(_settings.BackgroundOpacity * 100), 15, 100);
-            var opacityMenu = new Forms.ToolStripMenuItem($"Background Opacity ({initialPercent}%)");
+            var opacityMenu = new Forms.ToolStripMenuItem("Background Opacity");
             bool opacityDirty = false;
 
             var slider = new Forms.TrackBar
             {
                 Minimum = 15,
                 Maximum = 100,
+                SmallChange = 1,
+                LargeChange = 5,
                 TickStyle = Forms.TickStyle.None,
                 AutoSize = false,
                 Width = 140,
                 Height = 28,
-                Value = initialPercent
+                Value = initialPercent,
+                Location = new System.Drawing.Point(0, 0)
+            };
+
+            var valueLabel = new Forms.Label
+            {
+                Text = $"{initialPercent}%",
+                AutoSize = false,
+                Width = 54,
+                Height = 28,
+                TextAlign = System.Drawing.ContentAlignment.MiddleRight,
+                Location = new System.Drawing.Point(142, 0)
+            };
+
+            var panel = new Forms.Panel
+            {
+                Width = 200,
+                Height = 28,
+                BackColor = System.Drawing.Color.Transparent
+            };
+
+            panel.Controls.Add(slider);
+            panel.Controls.Add(valueLabel);
+
+            opacityMenu.DropDownOpening += (_, _) =>
+            {
+                ShowWidget();
+                _hideTimer.Stop();
             };
 
             slider.ValueChanged += (_, _) =>
             {
                 opacityDirty = true;
-                double opacity = slider.Value / 100.0;
-                opacityMenu.Text = $"Background Opacity ({slider.Value}%)";
-                ApplyBackgroundOpacity(opacity);
-                ShowWidget();
+                valueLabel.Text = $"{slider.Value}%";
+                ApplyBackgroundOpacity(slider.Value / 100.0);
             };
 
             void SaveIfChanged()
@@ -291,13 +337,18 @@ namespace NowPlayingWidget
             }
 
             slider.MouseUp += (_, _) => SaveIfChanged();
-            opacityMenu.DropDownClosed += (_, _) => SaveIfChanged();
-
-            opacityMenu.DropDownItems.Add(new Forms.ToolStripControlHost(slider)
+            opacityMenu.DropDownClosed += (_, _) =>
             {
+                SaveIfChanged();
+                _hideTimer.Start();
+            };
+
+            opacityMenu.DropDownItems.Add(new Forms.ToolStripControlHost(panel)
+            {
+                AutoSize = false,
+                Size = panel.Size,
                 Margin = new Forms.Padding(4, 2, 4, 2)
             });
-
 
             menu.Items.Add("Show Widget", null, (_, _) => ShowWidget());
             menu.Items.Add(opacityMenu);
@@ -614,24 +665,28 @@ namespace NowPlayingWidget
                     _currentSession.MediaPropertiesChanged += Session_MediaPropertiesChanged;
                 }
 
-                if (newSession != null)
-                {
-                    _ = RefreshUIAsync(newSession);
-                    UpdatePlayPauseIcon(newSession);
-                }
+            }
+
+            if (newSession != null)
+            {
+                _ = RefreshUIAsync(newSession);
+                UpdatePlayPauseIcon(newSession);
             }
         }
 
         private void UpdatePlayPauseIcon(GlobalSystemMediaTransportControlsSession session, bool showIfPlaying = false)
-        {  
+        {
             //Check that we aren't closing the app before trying to add changes to the dispatcher
             if (Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished) return;
 
             var playbackInfo = session.GetPlaybackInfo();
             bool isPlaying = playbackInfo?.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
 
+            if (session != GetCurrentSession()) return;
+
             _ = Dispatcher.InvokeAsync(() =>
             {
+                if (session != GetCurrentSession()) return;
                 PlayPauseIcon.Data = isPlaying ? _pauseIcon : _playIcon;
                 //Nudge the pause icon to keep it centered, with the optical trick to center the play icon
                 PlayPauseIcon.Margin = isPlaying ? new Thickness(0) : new Thickness(2, 0, 0, 0);
@@ -678,8 +733,12 @@ namespace NowPlayingWidget
                     albumArtImage = bitmap;
                 }
 
+                if (session != GetCurrentSession()) return;
+
                 await Dispatcher.InvokeAsync(() =>
                 {
+                    if (session != GetCurrentSession()) return;
+
                     TitleText.Text = properties.Title;
                     ArtistText.Text = properties.Artist;
                     AlbumArt.Source = albumArtImage;
@@ -792,9 +851,14 @@ namespace NowPlayingWidget
 
             if (_trayIcon != null)
             {
-                _trayIcon.ContextMenuStrip?.Dispose();
-                _trayIcon.Icon?.Dispose();
+                _trayIcon.Visible = false;
+                var menu = _trayIcon.ContextMenuStrip;
+                var icon = _trayIcon.Icon;
+                _trayIcon.ContextMenuStrip = null;
+                _trayIcon.Icon = null;
                 _trayIcon.Dispose();
+                menu?.Dispose();
+                icon?.Dispose();
             }
 
             base.OnClosed(e);
