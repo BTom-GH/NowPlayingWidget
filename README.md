@@ -12,7 +12,7 @@ Small widget to see and control currently playing media on your computer without
 * **Now Playing Display:** Shows the current track title, artist, and album artwork in a compact desktop widget. Control buttons also let you pause or change track.
 * * **Focus Media App:** Double-click the widget (or click the album art when not dragging) to bring the active media app to the front.
 * **Multi-Source Media Tracking:** Works across active Windows media sessions (such as music players and browsers). Scroll while hovering to browse these sessions.
-* **Drag & Remember Position:** Drag the widget anywhere on your screen; its position is saved locally (to `%LocalAppData%\NowPlayingWidget\position.json`) and restored automatically.
+* **Drag & Remember Position:** Drag the widget anywhere on your screen; its position is saved locally (to `%LocalAppData%\NowPlayingWidget\settings.json`) and restored automatically.
 * **System Tray Integration:** Runs quietly with a custom vinyl tray icon and tray menu options.
 <p align="center">
   <img width="59" height="58" alt="vinyl tray icon" src="https://github.com/user-attachments/assets/9c782f92-7e94-45c3-b941-47d73d910980" />
