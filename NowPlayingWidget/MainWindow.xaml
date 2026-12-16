@@ -41,7 +41,7 @@
     </Window.Resources>
 
 
-    <Border Background="#CC141414" BorderBrush="#28FFFFFF" BorderThickness="1" CornerRadius="14" Padding="10">
+    <Border x:Name="CardBorder" Background="#CC141414" BorderBrush="#28FFFFFF" BorderThickness="1" CornerRadius="14" Padding="10">
         <Grid VerticalAlignment="Center">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="Auto"/>

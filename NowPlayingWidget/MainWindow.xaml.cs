@@ -1,9 +1,12 @@
-﻿using System.Diagnostics;
+﻿using System.ComponentModel;
+using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.Json;
 using System.Windows;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Media.Imaging;
@@ -11,7 +14,7 @@ using System.Windows.Threading;
 using Windows.Media.Control;
 using Drawing = System.Drawing;
 using Forms = System.Windows.Forms;
-using System.Text.Json;
+
 
 namespace NowPlayingWidget
 {
@@ -21,6 +24,7 @@ namespace NowPlayingWidget
     public partial class MainWindow : Window
     {
         private readonly DispatcherTimer _hideTimer;
+        private bool _isHiding;
 
         // Session managing
         private readonly object _sessionsLock = new();
@@ -34,14 +38,43 @@ namespace NowPlayingWidget
         private readonly Geometry _pauseIcon = Geometry.Parse("M 0,1 H 3 V 11 H 0 Z M 6,1 H 9 V 11 H 6 Z");
         private Forms.NotifyIcon? _trayIcon;
 
+        //Parameter & delegate to show back the window with the media playing
         private const int SW_RESTORE = 9;
         private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
-        //File to save position of the widget
-        private static readonly string PositionFilePath = Path.Combine(
+
+        //To keep the app out of alt-tab menu / task bar
+        private const int GWL_EXSTYLE = -20;
+        private const long WS_EX_TOOLWINDOW = 0x00000080L;
+
+        //To only close the app using the trail
+        private bool _allowClose;
+
+        //File path to save settings of the widget
+        private static readonly string SettingsFilePath = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "NowPlayingWidget",
-        "position.json");
+        "settings.json");
+        private sealed class WidgetSettings
+        {
+            public double[]? Position { get; set; }
+            public double BackgroundOpacity { get; set; } = 0.80;
+        }
+
+        private WidgetSettings _settings = new();
+           
+        //To handle keeping the app out of alt-tab menu / task bar in both 32 & 64 bit
+        [DllImport("user32.dll", EntryPoint = "GetWindowLongW", SetLastError = true)]
+        private static extern int GetWindowLong32(IntPtr hWnd, int nIndex);
+
+        [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW", SetLastError = true)]
+        private static extern IntPtr GetWindowLongPtr64(IntPtr hWnd, int nIndex);
+
+        [DllImport("user32.dll", EntryPoint = "SetWindowLongW", SetLastError = true)]
+        private static extern int SetWindowLong32(IntPtr hWnd, int nIndex, int dwNewLong);
+
+        [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW", SetLastError = true)]
+        private static extern IntPtr SetWindowLongPtr64(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
 
         [DllImport("user32.dll")]
         private static extern bool SetForegroundWindow(IntPtr hWnd);
@@ -71,28 +104,72 @@ namespace NowPlayingWidget
         public MainWindow()
         {
             InitializeComponent();
-            LoadWindowPosition();
-            SetupTrayIcon();
 
             // Set up the timer to appear and hide the widget after 5 seconds
             // on music start / change
-            _hideTimer = new DispatcherTimer();
-            _hideTimer.Interval = TimeSpan.FromSeconds(5);
+            _hideTimer = new DispatcherTimer
+            {
+                Interval = TimeSpan.FromSeconds(5)
+            };
             _hideTimer.Tick += HideTimer_Tick;
+
+
+            LoadSettings();
+            SetupTrayIcon();
+
+            // Make sure the app doesnt prevent the computer from shutting down
+            if (System.Windows.Application.Current != null)
+            {
+                System.Windows.Application.Current.SessionEnding += App_SessionEnding;
+            }
 
             _ = StartListeningToMusic();
         }
 
-        private void LoadWindowPosition()
+        protected override void OnSourceInitialized(EventArgs e)
+        {
+            base.OnSourceInitialized(e);
+            HideFromAltTab();
+        }
+
+        // Make sure the app doesnt prevent the computer from shutting down
+        private void App_SessionEnding(object? sender, SessionEndingCancelEventArgs e)
+        {
+            _allowClose = true;
+        }
+
+        private void LoadSettings()
         {
             try
             {
-                if (!File.Exists(PositionFilePath)) return;
+                if (File.Exists(SettingsFilePath))
+                {
+                    string json = File.ReadAllText(SettingsFilePath).Trim();
 
-                string json = File.ReadAllText(PositionFilePath);
-                var pos = JsonSerializer.Deserialize<double[]>(json);
-                if (pos is not { Length: 2 } || double.IsNaN(pos[0]) || double.IsNaN(pos[1])) return;
+                    if (json.StartsWith('['))
+                    {
+                        // Backward compatibility with v1.0.0 position.json array format
+                        var legacyPos = JsonSerializer.Deserialize<double[]>(json);
+                        _settings = new WidgetSettings { Position = legacyPos };
+                    }
+                    else if (json.StartsWith('{'))
+                    {
+                        _settings = JsonSerializer.Deserialize<WidgetSettings>(json) ?? new WidgetSettings();
+                    }
+                }
+            }
+            catch
+            {
+                _settings = new WidgetSettings();
+            }
 
+            ApplyBackgroundOpacity(_settings.BackgroundOpacity);
+
+            var pos = _settings.Position;
+            if (pos is { Length: 2 } &&
+                double.IsFinite(pos[0]) &&
+                double.IsFinite(pos[1]))
+            {
                 // Verify the saved coordinates are still visible on the current monitor setup
                 double minX = SystemParameters.VirtualScreenLeft;
                 double minY = SystemParameters.VirtualScreenTop;
@@ -106,31 +183,42 @@ namespace NowPlayingWidget
                     Top = pos[1];
                 }
             }
-            catch
-            {
-                // Fall back to default startup position if the file is unreadable
-            }
         }
 
-        private void SaveWindowPosition()
+        private void SaveSettings()
         {
             try
             {
-                if (double.IsNaN(Left) || double.IsNaN(Top)) return;
+                if (double.IsFinite(Left) && double.IsFinite(Top))
+                {
+                    _settings.Position = [Left, Top];
+                }
 
-                string? dir = Path.GetDirectoryName(PositionFilePath);
+                string? dir = Path.GetDirectoryName(SettingsFilePath);
                 if (!string.IsNullOrEmpty(dir))
                 {
                     Directory.CreateDirectory(dir);
                 }
 
-                string json = JsonSerializer.Serialize(new[] { Left, Top });
-                File.WriteAllText(PositionFilePath, json);
+                string json = JsonSerializer.Serialize(_settings);
+                File.WriteAllText(SettingsFilePath, json);
             }
             catch
             {
-                // Ignore disk errors on shutdown
+                // Ignore disk errors
             }
+        }
+
+        private void ApplyBackgroundOpacity(double opacity)
+        {
+            if (!double.IsFinite(opacity))
+            {
+                opacity = 0.80;
+            }
+
+            _settings.BackgroundOpacity = Math.Clamp(opacity, 0.15, 1.0);
+            byte alpha = (byte)Math.Round(_settings.BackgroundOpacity * 255);
+            CardBorder.Background = new SolidColorBrush(System.Windows.Media.Color.FromArgb(alpha, 20, 20, 20));
         }
 
         private Drawing.Icon CreateVinylIcon()
@@ -170,8 +258,55 @@ namespace NowPlayingWidget
         private void SetupTrayIcon()
         {
             var menu = new Forms.ContextMenuStrip();
+
+            int initialPercent = Math.Clamp((int)Math.Round(_settings.BackgroundOpacity * 100), 15, 100);
+            var opacityMenu = new Forms.ToolStripMenuItem($"Background Opacity ({initialPercent}%)");
+            bool opacityDirty = false;
+
+            var slider = new Forms.TrackBar
+            {
+                Minimum = 15,
+                Maximum = 100,
+                TickStyle = Forms.TickStyle.None,
+                AutoSize = false,
+                Width = 140,
+                Height = 28,
+                Value = initialPercent
+            };
+
+            slider.ValueChanged += (_, _) =>
+            {
+                opacityDirty = true;
+                double opacity = slider.Value / 100.0;
+                opacityMenu.Text = $"Background Opacity ({slider.Value}%)";
+                ApplyBackgroundOpacity(opacity);
+                ShowWidget();
+            };
+
+            void SaveIfChanged()
+            {
+                if (!opacityDirty) return;
+                opacityDirty = false;
+                SaveSettings();
+            }
+
+            slider.MouseUp += (_, _) => SaveIfChanged();
+            opacityMenu.DropDownClosed += (_, _) => SaveIfChanged();
+
+            opacityMenu.DropDownItems.Add(new Forms.ToolStripControlHost(slider)
+            {
+                Margin = new Forms.Padding(4, 2, 4, 2)
+            });
+
+
             menu.Items.Add("Show Widget", null, (_, _) => ShowWidget());
-            menu.Items.Add("Exit", null, (_, _) => Close());
+            menu.Items.Add(opacityMenu);
+            menu.Items.Add(new Forms.ToolStripSeparator());
+            menu.Items.Add("Exit", null, (_, _) =>
+            {
+                _allowClose = true;
+                Close();
+            });
 
             _trayIcon = new Forms.NotifyIcon
             {
@@ -200,17 +335,25 @@ namespace NowPlayingWidget
                 FocusCurrentApp();
                 return;
             }
+
             // Record window position before dragging
             double startLeft = Left;
             double startTop = Top;
 
-            DragMove();
+            try
+            {
+                DragMove();
+            }
+            catch (InvalidOperationException)
+            {
+                return;
+            }
 
             // If the widget barely moved and you clicked the album art, treat it as a click and open the app playing the media
             bool didMove = Math.Abs(Left - startLeft) > 2 || Math.Abs(Top - startTop) > 2;
             if (didMove)
             {
-                SaveWindowPosition();
+                SaveSettings();
             }
             else if (e.OriginalSource == AlbumArt)
             {
@@ -252,6 +395,7 @@ namespace NowPlayingWidget
         private void HideTimer_Tick(object? sender, EventArgs e)
         {
             _hideTimer.Stop();
+            _isHiding = true;
 
             // Smooth 1-second fade out animation
             DoubleAnimation fadeOut = new DoubleAnimation
@@ -260,11 +404,26 @@ namespace NowPlayingWidget
                 To = 0.0,
                 Duration = new Duration(TimeSpan.FromSeconds(1))
             };
+
+            fadeOut.Completed += (_, _) =>
+            {
+                if (_isHiding)
+                {
+                    Visibility = Visibility.Hidden;
+                }
+            };
+
             BeginAnimation(Window.OpacityProperty, fadeOut);
         }
 
         private void ShowWidget()
         {
+            _isHiding = false;
+            if (Visibility != Visibility.Visible)
+            {
+                Visibility = Visibility.Visible;
+            }
+
             DoubleAnimation fadeIn = new DoubleAnimation
             {
                 To = 1.0,
@@ -277,12 +436,21 @@ namespace NowPlayingWidget
             _hideTimer.Start();
         }
 
+        private GlobalSystemMediaTransportControlsSession? GetCurrentSession()
+        {
+            lock (_sessionsLock)
+            {
+                return _currentSession;
+            }
+        }
+
         //Open the app playing the current media. If its a browser, open the proper window if possible.
         private void FocusCurrentApp()
         {
-            if (_currentSession == null) return;
+            var session = GetCurrentSession();
+            if (session == null) return;
 
-            string appId = _currentSession.SourceAppUserModelId?.ToLowerInvariant() ?? string.Empty;
+            string appId = session.SourceAppUserModelId?.ToLowerInvariant() ?? string.Empty;
 
             string? processName = appId switch
             {
@@ -410,16 +578,17 @@ namespace NowPlayingWidget
         private void AnySession_PlaybackInfoChanged(GlobalSystemMediaTransportControlsSession sender, PlaybackInfoChangedEventArgs args)
         {
             var status = sender.GetPlaybackInfo()?.PlaybackStatus;
+            var current = GetCurrentSession();
 
             // If a different app just started playing, switch the widget to it immediately
-            if (status == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing && sender != _currentSession)
+            if (status == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing && sender != current)
             {
                 UpdateSong(sender);
                 return;
             }
 
             // Otherwise, if it's the currently displayed app, just update its Play/Pause icon
-            if (sender == _currentSession)
+            if (sender == current)
             {
                 UpdatePlayPauseIcon(sender, showIfPlaying: true);
             }
@@ -427,31 +596,41 @@ namespace NowPlayingWidget
 
         private void UpdateSong(GlobalSystemMediaTransportControlsSession? newSession)
         {
-            if (newSession == _currentSession) return;
-
-            // If we are already listening to a session, unsubscribe to prevent duplicate events
-            if (_currentSession != null)
+            lock (_sessionsLock)
             {
-                _currentSession.MediaPropertiesChanged -= Session_MediaPropertiesChanged;
-            }
+                if (newSession == _currentSession) return;
 
-            _currentSession = newSession;
+                // If we are already listening to a session, unsubscribe to prevent duplicate events
+                if (_currentSession != null)
+                {
+                    _currentSession.MediaPropertiesChanged -= Session_MediaPropertiesChanged;
+                }
 
-            // Subscribe to the new session
-            if (_currentSession != null)
-            {
-                _currentSession.MediaPropertiesChanged += Session_MediaPropertiesChanged;
-                _ = RefreshUIAsync(_currentSession);
-                UpdatePlayPauseIcon(_currentSession);
+                _currentSession = newSession;
+
+                // Subscribe to the new session
+                if (_currentSession != null)
+                {
+                    _currentSession.MediaPropertiesChanged += Session_MediaPropertiesChanged;
+                }
+
+                if (newSession != null)
+                {
+                    _ = RefreshUIAsync(newSession);
+                    UpdatePlayPauseIcon(newSession);
+                }
             }
         }
 
         private void UpdatePlayPauseIcon(GlobalSystemMediaTransportControlsSession session, bool showIfPlaying = false)
-        {
+        {  
+            //Check that we aren't closing the app before trying to add changes to the dispatcher
+            if (Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished) return;
+
             var playbackInfo = session.GetPlaybackInfo();
             bool isPlaying = playbackInfo?.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
 
-            Dispatcher.Invoke(() =>
+            _ = Dispatcher.InvokeAsync(() =>
             {
                 PlayPauseIcon.Data = isPlaying ? _pauseIcon : _playIcon;
                 //Nudge the pause icon to keep it centered, with the optical trick to center the play icon
@@ -467,7 +646,7 @@ namespace NowPlayingWidget
         private async void Session_MediaPropertiesChanged(GlobalSystemMediaTransportControlsSession sender, MediaPropertiesChangedEventArgs args)
         {
             // Windows fires this on a background thread, so we pass it to our Refresh method
-            if (sender == _currentSession)
+            if (sender == GetCurrentSession())
             {
                 await RefreshUIAsync(sender);
             }
@@ -477,6 +656,8 @@ namespace NowPlayingWidget
         {
             try
             {
+                if (Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished) return;
+
                 var properties = await session.TryGetMediaPropertiesAsync();
                 if (properties == null) return;
 
@@ -497,7 +678,7 @@ namespace NowPlayingWidget
                     albumArtImage = bitmap;
                 }
 
-                Dispatcher.Invoke(() =>
+                await Dispatcher.InvokeAsync(() =>
                 {
                     TitleText.Text = properties.Title;
                     ArtistText.Text = properties.Artist;
@@ -515,9 +696,10 @@ namespace NowPlayingWidget
         {
             try
             {
-                if (_currentSession != null)
+                var session = GetCurrentSession();
+                if (session != null)
                 {
-                    await _currentSession.TrySkipPreviousAsync();
+                    await session.TrySkipPreviousAsync();
                 }
             }
             catch { }
@@ -527,9 +709,10 @@ namespace NowPlayingWidget
         {
             try
             {
-                if (_currentSession != null)
+                var session = GetCurrentSession();
+                if (session != null)
                 {
-                    await _currentSession.TryTogglePlayPauseAsync();
+                    await session.TryTogglePlayPauseAsync();
                 }
             }
             catch { }
@@ -539,30 +722,67 @@ namespace NowPlayingWidget
         {
             try
             {
-                if (_currentSession != null)
+                var session = GetCurrentSession();
+                if (session != null)
                 {
-                    await _currentSession.TrySkipNextAsync();
+                    await session.TrySkipNextAsync();
                 }
             }
             catch { }
         }
 
+        private void HideFromAltTab()
+        {
+            var hwnd = new WindowInteropHelper(this).Handle;
+            if (hwnd == IntPtr.Zero) return;
+
+            //check if we are running on x64 or x32
+            if (IntPtr.Size == 8)
+            {
+                long exStyle = GetWindowLongPtr64(hwnd, GWL_EXSTYLE).ToInt64();
+                SetWindowLongPtr64(hwnd, GWL_EXSTYLE, new IntPtr(exStyle | WS_EX_TOOLWINDOW));
+            }
+            else
+            {
+                int exStyle = GetWindowLong32(hwnd, GWL_EXSTYLE);
+                SetWindowLong32(hwnd, GWL_EXSTYLE, exStyle | (int)WS_EX_TOOLWINDOW);
+            }
+        }
+
+        protected override void OnClosing(System.ComponentModel.CancelEventArgs e)
+        {
+            if (!_allowClose)
+            {
+                e.Cancel = true;
+                return;
+            }
+
+            base.OnClosing(e);
+        }
+
         protected override void OnClosed(EventArgs e)
         {
             _hideTimer.Stop();
+
+            if (System.Windows.Application.Current != null)
+            {
+                System.Windows.Application.Current.SessionEnding -= App_SessionEnding;
+            }
+
             if (_sessionManager != null)
             {
                 _sessionManager.SessionsChanged -= SessionManager_SessionsChanged;
                 _sessionManager.CurrentSessionChanged -= SessionManager_CurrentSessionChanged;
             }
 
-            if (_currentSession != null)
-            {
-                _currentSession.MediaPropertiesChanged -= Session_MediaPropertiesChanged;
-            }
-
             lock (_sessionsLock)
             {
+                if (_currentSession != null)
+                {
+                    _currentSession.MediaPropertiesChanged -= Session_MediaPropertiesChanged;
+                    _currentSession = null;
+                }
+
                 foreach (var session in _allSessions)
                 {
                     session.PlaybackInfoChanged -= AnySession_PlaybackInfoChanged;
