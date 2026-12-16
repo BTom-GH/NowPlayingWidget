@@ -25,6 +25,7 @@ namespace NowPlayingWidget
     {
         private readonly DispatcherTimer _hideTimer;
         private bool _isHiding;
+        private bool _isDragging;
 
         // Session managing
         private readonly object _sessionsLock = new();
@@ -235,8 +236,8 @@ namespace NowPlayingWidget
                 opacity = 0.80;
             }
 
-            _settings.BackgroundOpacity = Math.Clamp(opacity, 0.15, 1.0);
-            byte alpha = (byte)Math.Round(_settings.BackgroundOpacity * 255);
+            _settings.BackgroundOpacity = Math.Clamp(opacity, 0, 1.0);
+            byte alpha = Math.Max((byte)1, (byte)Math.Round(_settings.BackgroundOpacity * 255));
             CardBorder.Background = new SolidColorBrush(System.Windows.Media.Color.FromArgb(alpha, 20, 20, 20));
         }
 
@@ -278,13 +279,13 @@ namespace NowPlayingWidget
         {
             var menu = new Forms.ContextMenuStrip();
 
-            int initialPercent = Math.Clamp((int)Math.Round(_settings.BackgroundOpacity * 100), 15, 100);
+            int initialPercent = Math.Clamp((int)Math.Round(_settings.BackgroundOpacity * 100), 0, 100);
             var opacityMenu = new Forms.ToolStripMenuItem("Background Opacity");
             bool opacityDirty = false;
 
             var slider = new Forms.TrackBar
             {
-                Minimum = 15,
+                Minimum = 0,
                 Maximum = 100,
                 SmallChange = 1,
                 LargeChange = 5,
@@ -390,6 +391,8 @@ namespace NowPlayingWidget
             // Record window position before dragging
             double startLeft = Left;
             double startTop = Top;
+            _isDragging = true;
+            _hideTimer.Stop();
 
             try
             {
@@ -398,6 +401,12 @@ namespace NowPlayingWidget
             catch (InvalidOperationException)
             {
                 return;
+            }
+            finally
+            {
+                _isDragging = false;
+                _hideTimer.Stop();
+                _hideTimer.Start();
             }
 
             // If the widget barely moved and you clicked the album art, treat it as a click and open the app playing the media
@@ -445,8 +454,10 @@ namespace NowPlayingWidget
 
         private void HideTimer_Tick(object? sender, EventArgs e)
         {
+            if (_isDragging) return;
             _hideTimer.Stop();
             _isHiding = true;
+
 
             // Smooth 1-second fade out animation
             DoubleAnimation fadeOut = new DoubleAnimation
@@ -484,7 +495,10 @@ namespace NowPlayingWidget
 
             // Restart the countdown timer
             _hideTimer.Stop();
-            _hideTimer.Start();
+            if (!_isDragging)
+            {
+                _hideTimer.Start();
+            }
         }
 
         private GlobalSystemMediaTransportControlsSession? GetCurrentSession()
